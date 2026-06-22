@@ -7,6 +7,7 @@ import sys
 import signal
 import argparse
 import hashlib
+import hmac
 import datetime
 import queue
 import ssl
@@ -155,9 +156,43 @@ def log(msg: str, level: str = "info"):
     icon  = icons.get(level, INFO)
     print(f"{icon} [{ts}] {msg}")
 
-def handle_session(sess: Session):
-    log(f"New session #{sess.id} from {sess.addr}:{sess.port}", "ok")
+def do_handshake(sess: Session) -> bool:
+    try:
+        nonce = os.urandom(16).hex()
+        ts    = str(int(time.time()))
+        sess.sock.settimeout(10)
+        sess.sock.sendall(f"CHALLENGE:{nonce}:{ts}\n".encode())
 
+        resp = b""
+        while not resp.endswith(b"\n"):
+            chunk = sess.sock.recv(1)
+            if not chunk:
+                return False
+            resp += chunk
+
+        resp = resp.decode().strip()
+        if not resp.startswith("RESPONSE:"):
+            return False
+
+        client_mac  = resp[9:]
+        expected    = hmac.new(SHARED_KEY, (nonce + ts).encode(), "sha256").hexdigest()
+        return hmac.compare_digest(client_mac, expected)
+    except Exception as e:
+        log(f"Handshake error: {e}", "err")
+        return False
+
+
+def handle_session(sess: Session):
+    log(f"Connection #{sess.id} from {sess.addr}:{sess.port}", "info")
+
+    if not NO_AUTH and not do_handshake(sess):
+        log(f"#{sess.id} auth failed ({sess.addr}) — rejected", "err")
+        try: sess.sock.close()
+        except: pass
+        SM.remove(sess.id)
+        return
+
+    log(f"New session #{sess.id} from {sess.addr}:{sess.port}", "ok")
     try:
         hostname = sess.send("hostname")
         if hostname and len(hostname) < 100:
@@ -211,6 +246,8 @@ def shell_listener(host: str, port: int):
             log(f"Accept error: {e}", "err")
 
 WEB_PASSWORD = "snapec2"
+SHARED_KEY   = b"snapec2_secret"
+NO_AUTH      = False
 TOKENS       = set()
 
 
@@ -1448,7 +1485,9 @@ def get_args():
     p.add_argument("--host",      default="0.0.0.0",       help="Bind address (default: 0.0.0.0)")
     p.add_argument("--port",      type=int, default=4444,  help="Shell listener port (default: 4444)")
     p.add_argument("--web-port",  type=int, default=8080,  help="Web UI port (default: 8080)")
-    p.add_argument("--password",  default="snapec2",  help="Web UI password (default: snapec2)")
+    p.add_argument("--password",  default="snapec2",       help="Web UI password (default: snapec2)")
+    p.add_argument("--key",       default="snapec2_secret", help="Shared HMAC key for implant auth")
+    p.add_argument("--no-auth",   action="store_true",      help="Disable challenge-response (for msfvenom/legacy shells)")
     p.add_argument("--no-cli",    action="store_true",     help="Disable interactive CLI")
     p.add_argument("--no-banner", action="store_true")
     return p.parse_args()
@@ -1457,8 +1496,10 @@ def get_args():
 def main():
     args = get_args()
 
-    global WEB_PASSWORD
+    global WEB_PASSWORD, SHARED_KEY, NO_AUTH
     WEB_PASSWORD = args.password
+    SHARED_KEY   = args.key.encode()
+    NO_AUTH      = args.no_auth
 
     signal.signal(signal.SIGINT, lambda s, f: (print(f"\n{ERR} Shutting down..."), os._exit(0)))
 
@@ -1469,6 +1510,7 @@ def main():
     log(f"Shell listener : {args.host}:{args.port}", "info")
     log(f"Web UI         : http://{args.host}:{args.web_port}", "info")
     log(f"Password       : {args.password}", "info")
+    log(f"Auth           : {'DISABLED (--no-auth)' if NO_AUTH else f'HMAC-SHA256 key={args.key}'}", "info")
     print()
 
     # Start shell listener thread
